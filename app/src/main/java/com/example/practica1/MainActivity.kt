@@ -16,11 +16,14 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.coroutineScope
 import kotlin.system.measureTimeMillis
 import androidx.lifecycle.lifecycleScope
 import android.os.Handler
 import android.os.Looper
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -28,41 +31,51 @@ class MainActivity : ComponentActivity() {
         setContent {
             Surface(color = MaterialTheme.colorScheme.background) {
                 DemoScreen(
-                    runSequential = {
-                        // ¡ATENCIÓN! Esto corre en el hilo principal y CONGELA la UI.
+                    runSequential = { n, repetitions ->
                         var result = 0
                         val elapsed = measureTimeMillis {
-                            result = longPrimeCount(100_000)
+                            repeat(repetitions) {
+                                result = longPrimeCount(n)
+                            }
                         }
-                        "Secuencial (bloquea UI): primes=$result en ${elapsed} ms"
+                        "Secuencial ($repetitions repeticiones): primes=$result en ${elapsed} ms"
                     },
-                    runOnThread = { onDone ->
+                    runOnThread = { n, repetitions, onDone ->
                         Thread {
                             var result = 0
-                            val elapsed = measureTimeMillis {
-                                result = longPrimeCount(400_000) // súbelo un poco si hace falta
+                            val start = System.currentTimeMillis()
+                            val threads = mutableListOf<Thread>()
+                            repeat(repetitions) {
+                                val t = Thread { result = longPrimeCount(n) }
+                                threads.add(t)
+                                t.start()
                             }
-
-                            // Pausa opcional para que el spinner sea visible (demo)
-                            try { Thread.sleep(1000) } catch (_: InterruptedException) {}
+                            threads.forEach { it.join() }
+                            val elapsed = System.currentTimeMillis() - start
 
                             runOnUiThread {
-                                onDone("Thread (concurrente): primes=$result en ${elapsed} ms")
+                                onDone("Thread ($repetitions repeticiones): primes=$result en ${elapsed} ms")
                             }
                         }.start()
                     },
-                    runWithCoroutines = { onDone ->
+                    runWithCoroutines = { n, repetitions, onDone ->
                         lifecycleScope.launch(Dispatchers.Default) {
                             var result = 0
-                            val elapsed = measureTimeMillis {
-                                result = longPrimeCount(400_000) // súbelo para ver el spinner
+                            val start = System.currentTimeMillis()
+
+                            coroutineScope {
+                                val jobs = List(repetitions) {
+                                    launch(Dispatchers.Default) {
+                                        result = longPrimeCount(n)
+                                    }
+                                }
+                                jobs.forEach { it.join() }
                             }
 
-                            // Pausa opcional de demostración
-                            delay(700)
+                            val elapsed = System.currentTimeMillis() - start
 
                             withContext(Dispatchers.Main) {
-                                onDone("Coroutine (concurrente): primes=$result en ${elapsed} ms")
+                                onDone("Coroutine ($repetitions repeticiones): primes=$result en ${elapsed} ms")
                             }
                         }
                     }
@@ -74,12 +87,16 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun DemoScreen(
-    runSequential: () -> String,
-    runOnThread: (onDone: (String) -> Unit) -> Unit,
-    runWithCoroutines: (onDone: (String) -> Unit) -> Unit
+    runSequential: (n: Int, repetitions: Int) -> String,
+    runOnThread: (n: Int, repetitions: Int, onDone: (String) -> Unit) -> Unit,
+    runWithCoroutines: (n: Int, repetitions: Int, onDone: (String) -> Unit) -> Unit
 ) {
     var status by remember { mutableStateOf("Listo. Elige un modo de ejecución.") }
     var isBusy by remember { mutableStateOf(false) }
+
+    val N = 5 // Número base de repeticiones
+    val multiples = listOf(1, 2, 3, 4, 5) // N, 2N, 3N, 4N, 5N
+    val nPrimes = 500_000 // Ajusta según tu dispositivo
 
     Column(
         modifier = Modifier
@@ -94,53 +111,61 @@ private fun DemoScreen(
             CircularProgressIndicator()
         }
 
-        // 1) SECuENCIAL: BLOQUEA LA UI
         Button(
             onClick = {
                 isBusy = true
-                status = "Ejecutando SECuENCIAL (bloquea UI)..."
-
-                // Truco: Posteamos el trabajo pesado al siguiente frame
-                // para que la UI pinte el spinner y luego se congele.
+                status = "Ejecutando secuencial..."
                 Handler(Looper.getMainLooper()).post {
-                    val msg = runSequential() // <- sigue en el hilo principal (bloquea)
+                    val results = multiples.joinToString("\n") { factor ->
+                        runSequential(nPrimes, N * factor)
+                    }
                     isBusy = false
-                    status = msg
+                    status = results
                 }
             },
             enabled = !isBusy
-        ) {
-            Text("Secuencial (bloquea UI)")
-        }
+        ) { Text("Secuencial (N,2N,3N...)") }
 
-        // 2) CONCURRENTE con THREAD
         Button(
             onClick = {
                 isBusy = true
-                status = "Ejecutando en Thread..."
-                runOnThread { msg ->
-                    isBusy = false
-                    status = msg
+                status = "Ejecutando en Threads..."
+                val results = mutableListOf<String>()
+                fun runNext(index: Int) {
+                    if (index >= multiples.size) {
+                        isBusy = false
+                        status = results.joinToString("\n")
+                        return
+                    }
+                    runOnThread(nPrimes, N * multiples[index]) { msg ->
+                        results.add(msg)
+                        runNext(index + 1)
+                    }
                 }
+                runNext(0)
             },
             enabled = !isBusy
-        ) {
-            Text("Concurrente: Thread")
-        }
+        ) { Text("Concurrente: Threads (N,2N,3N...)") }
 
-        // 3) CONCURRENTE con COROUTINES
         Button(
             onClick = {
                 isBusy = true
                 status = "Ejecutando con Coroutines..."
-                runWithCoroutines { msg ->
-                    isBusy = false
-                    status = msg
+                val results = mutableListOf<String>()
+                fun runNext(index: Int) {
+                    if (index >= multiples.size) {
+                        isBusy = false
+                        status = results.joinToString("\n")
+                        return
+                    }
+                    runWithCoroutines(nPrimes, N * multiples[index]) { msg ->
+                        results.add(msg)
+                        runNext(index + 1)
+                    }
                 }
+                runNext(0)
             },
             enabled = !isBusy
-        ) {
-            Text("Concurrente: Coroutines")
-        }
+        ) { Text("Concurrente: Coroutines (N,2N,3N...)") }
     }
 }
